@@ -350,44 +350,56 @@ bool ReceiveRingBuffer::receive(uint64_t p, unsigned packetSlot, unsigned ifTrac
         warning = takePacketLossWarning(now);
     }
 
-    // A frozen event contains at most one period for each modulo slot. Keep
-    // that exact slot immutable and write the live period to the other bank.
-    Buffer *dst;
-    if (mode == SINGLE) {
-        const bool protected0 = bank[0]->header(p).absolutePeriod >= eventStart &&
-                                bank[0]->header(p).absolutePeriod < eventStart + eventCount;
-        const bool protected1 = bank[1]->header(p).absolutePeriod >= eventStart &&
-                                bank[1]->header(p).absolutePeriod < eventStart + eventCount;
-        if (protected0 && protected1)
-            throw std::runtime_error("both receive slots are protected by one event");
-        if (protected0)
-            dst = bank[1].get();
-        else if (protected1)
-            dst = bank[0].get();
-        else if (bank[0]->header(p).absolutePeriod == p)
-            dst = bank[0].get();
-        else if (bank[1]->header(p).absolutePeriod == p)
-            dst = bank[1].get();
-        else
-            dst = bank[0].get();
-    } else if (p < anchor) {
-        // A period received while the event was protected may live in either
-        // bank. Keep late packets in that same slot after RELEASE instead of
-        // splitting one period across A/B and reporting false packet loss.
-        if (bank[0]->header(p).absolutePeriod == p)
-            dst = bank[0].get();
-        else if (bank[1]->header(p).absolutePeriod == p)
-            dst = bank[1].get();
-        else
-            dst = bank[1 - firstBank].get();
-    } else {
-        dst = bank[(firstBank + (p - anchor) / half) % 2].get();
+    RcvFrameHeader *header = latestHeader;
+    unsigned char *frame = latestFrame;
+    if (periodAdvanced || p != latest || !header) {
+        // Both receive banks have the same modulo layout.
+        const size_t slot = p % half;
+        // A frozen event contains at most one period for each modulo slot. Keep
+        // that exact slot immutable and write the live period to the other bank.
+        Buffer *dst;
+        if (mode == SINGLE) {
+            const bool protected0 = bank[0]->headers[slot].absolutePeriod >= eventStart &&
+                                    bank[0]->headers[slot].absolutePeriod < eventStart + eventCount;
+            const bool protected1 = bank[1]->headers[slot].absolutePeriod >= eventStart &&
+                                    bank[1]->headers[slot].absolutePeriod < eventStart + eventCount;
+            if (protected0 && protected1)
+                throw std::runtime_error("both receive slots are protected by one event");
+            if (protected0)
+                dst = bank[1].get();
+            else if (protected1)
+                dst = bank[0].get();
+            else if (bank[0]->headers[slot].absolutePeriod == p)
+                dst = bank[0].get();
+            else if (bank[1]->headers[slot].absolutePeriod == p)
+                dst = bank[1].get();
+            else
+                dst = bank[0].get();
+        } else if (p < anchor) {
+            // A period received while the event was protected may live in either
+            // bank. Keep late packets in that same slot after RELEASE instead of
+            // splitting one period across A/B and reporting false packet loss.
+            if (bank[0]->headers[slot].absolutePeriod == p)
+                dst = bank[0].get();
+            else if (bank[1]->headers[slot].absolutePeriod == p)
+                dst = bank[1].get();
+            else
+                dst = bank[1 - firstBank].get();
+        } else {
+            dst = bank[(firstBank + (p - anchor) / half) % 2].get();
+        }
+        header = &dst->headers[slot];
+        frame = dst->data + slot * frameBytes;
+        if (header->absolutePeriod != p) {
+            *header = {p, 0, ifTrace};
+            dst->periodTags[slot].store(p, std::memory_order_relaxed);
+        }
+        if (p == latest) {
+            latestHeader = header;
+            latestFrame = frame;
+        }
     }
-    auto &h = dst->header(p);
-    if (h.absolutePeriod != p) {
-        h = {p, 0, ifTrace};
-        dst->periodTags[p % dst->capacity].store(p, std::memory_order_relaxed);
-    }
+    auto &h = *header;
     if (h.ifTrace != ifTrace) {
         ++conflicting;
         return false;
@@ -397,7 +409,7 @@ bool ReceiveRingBuffer::receive(uint64_t p, unsigned packetSlot, unsigned ifTrac
         ++duplicate;
         return false;
     }
-    std::memcpy(dst->packet(p, packetSlot), packet, packetBytes);
+    std::memcpy(frame + size_t(packetSlot) * packetBytes, packet, packetBytes);
     h.boardMask |= bit;
     ++received;
     lock.unlock();
@@ -433,6 +445,7 @@ void ReceiveRingBuffer::beginFreeze(uint64_t start, uint64_t count) {
         freezeStarted = std::chrono::steady_clock::now();
         frozen = true;
         consolidated = false;
+        latestHeader = nullptr;
         mode = SINGLE;
     }
     // Period tags are atomic snapshots. Event slots are already protected, so
@@ -470,6 +483,7 @@ void ReceiveRingBuffer::release() {
     anchor = latest + 1;
     firstBank = 0;
     finalizedEnd = std::max(finalizedEnd, settledEndUnlocked());
+    latestHeader = nullptr;
     mode = NORMAL;
     frozen = false;
     consolidated = false;

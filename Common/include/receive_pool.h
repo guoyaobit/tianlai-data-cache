@@ -105,6 +105,9 @@ class ReceiveRingBuffer {
     uint64_t anchor = 0;
     uint64_t oldest = 0;
     uint64_t latest = 0;
+    // Slot pointers for the latest period. The receive mutex protects both.
+    RcvFrameHeader *latestHeader = nullptr;
+    unsigned char *latestFrame = nullptr;
     uint64_t finalizedEnd = 0;
     uint64_t eventStart = 0;
     uint64_t eventCount = 0;
