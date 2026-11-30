@@ -1,0 +1,70 @@
+---
+- name: Isolate cache receive CPUs through GRUB
+  hosts: cache_nodes
+  gather_facts: false
+  become: true
+  serial: 1
+  tasks:
+    - name: Read deployed cache configuration
+      ansible.builtin.slurp:
+        src: "{{ tianlai_root }}/config/server.yaml"
+      register: cache_config
+
+    - name: Read CPU assignments
+      ansible.builtin.set_fact:
+        cache_cpu_config: "{{ cache_config.content | b64decode | from_yaml }}"
+
+    - name: Validate CPU assignments and existing GRUB settings
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -c
+          - |
+            import json
+            import os
+            import re
+            import sys
+            from pathlib import Path
+
+            config = json.load(sys.stdin)
+            count = 8 if int(sys.argv[1]) < 3 else 4
+            receive = [config.get(f"cpuId{i}") for i in range(count)]
+            send = [config.get(f"sendCpuId{i}") for i in range(2)]
+            available = os.sched_getaffinity(0)
+            workers = receive + send
+            if (any(type(cpu) is not int or cpu not in available for cpu in workers)
+                    or len(set(workers)) != len(workers) or not available.difference(workers)):
+                sys.exit("Expected distinct online receive/send CPUs and at least one background CPU")
+
+            dropin = Path("/etc/default/grub.d/98-tianlai-cpu-isolation.cfg")
+            files = [Path("/etc/default/grub"), *dropin.parent.glob("*.cfg")]
+            for path in files:
+                if path != dropin and any(re.search(r"\bisolcpus\s*=", line)
+                                           for line in path.read_text().splitlines()
+                                           if not line.lstrip().startswith("#")):
+                    sys.exit(f"Existing isolcpus setting in {path}; review it before proceeding")
+            print(",".join(map(str, sorted(receive))))
+          - "{{ tianlai_server_id | string }}"
+        stdin: "{{ cache_cpu_config | to_json }}"
+      register: isolation
+      changed_when: false
+      check_mode: false
+
+    - name: Set the GRUB receive CPU isolation parameter
+      ansible.builtin.copy:
+        dest: /etc/default/grub.d/98-tianlai-cpu-isolation.cfg
+        owner: root
+        group: root
+        mode: '0644'
+        backup: true
+        content: |
+          GRUB_CMDLINE_LINUX="${GRUB_CMDLINE_LINUX-} isolcpus=domain,{{ isolation.stdout | trim }}"
+
+    - name: Regenerate the boot menu
+      ansible.builtin.command:
+        argv: [update-grub]
+
+    - name: Verify the generated kernel command line
+      ansible.builtin.command:
+        argv: [grep, -F, "isolcpus=domain,{{ isolation.stdout | trim }}", /boot/grub/grub.cfg]
+      changed_when: false

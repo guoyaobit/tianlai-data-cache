@@ -1,0 +1,35 @@
+---
+- name: Disable the desktop on the remote station cache nodes
+  hosts: cache_nodes
+  gather_facts: false
+  become: true
+  serial: 1
+  tasks:
+    - name: Switch the remote station nodes to console startup
+      when: tianlai_server_id | int in [11, 12, 13]
+      block:
+        - name: Read the default startup target
+          ansible.builtin.command:
+            argv: [systemctl, get-default]
+          register: cache_boot_target
+          changed_when: false
+          check_mode: false
+
+        - name: Set console startup for future boots
+          ansible.builtin.command:
+            argv: [systemctl, set-default, multi-user.target]
+          when: cache_boot_target.stdout | trim != 'multi-user.target'
+
+        - name: Check whether the display manager is running
+          ansible.builtin.command:
+            argv: [systemctl, is-active, display-manager.service]
+          register: cache_display_manager
+          changed_when: false
+          failed_when: cache_display_manager.rc not in [0, 3, 4]
+          check_mode: false
+
+        - name: Stop the desktop login service
+          ansible.builtin.systemd:
+            name: display-manager.service
+            state: stopped
+          when: cache_display_manager.stdout | trim in ['active', 'reloading', 'activating']

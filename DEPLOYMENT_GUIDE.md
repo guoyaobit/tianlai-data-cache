@@ -21,6 +21,29 @@
 
 ## 2. 部署前准备
 
+### 按需隔离接收线程的 CPU
+
+最后三台缓存节点可分别应用桌面停用和接收核隔离。在 `deploy/ansible` 目录运行：
+
+```bash
+ansible-playbook -i inventory.yml --ask-become-pass disable_cache_desktop.yml \
+  --limit 'tianlaistore12,tianlaistore13,tianlaistore14'
+ansible-playbook -i inventory.yml --ask-become-pass configure_cpu_isolation.yml \
+  --limit 'tianlaistore12,tianlaistore13,tianlaistore14'
+```
+
+第一条会立即停止图形登录服务并结束桌面会话，同时将后续启动目标设为 `multi-user.target`。第二条写入 GRUB，隔离在重启后生效。两项任务均按需执行。若节点原来以 `graphical.target` 启动，可用 `sudo systemctl set-default graphical.target` 恢复默认桌面启动，再用 `sudo systemctl start display-manager.service` 启动桌面。建议分别记录关闭桌面后和隔离生效后的缺包增量。
+
+在 `deploy/ansible` 目录先对 `tianlaistore13` 执行：
+
+```bash
+ansible-playbook -i inventory.yml --ask-become-pass configure_cpu_isolation.yml --limit tianlaistore13
+```
+
+任务从已部署的 `server.yaml` 读取接收核，检查它们与发送核互不重叠，并至少留一个 CPU 给后台任务。它将 `isolcpus=domain` 写入独立的 GRUB 配置文件并重新生成启动菜单。其他 GRUB 配置文件已有 `isolcpus` 时，任务会停止以避免冲突。此设置只影响调度负载均衡。IRQ、SMT 和接收线程绑核仍需分别核对。
+
+在维护窗口重启后，查看 `cat /proc/cmdline` 和 `cat /sys/devices/system/cpu/isolated`。若要撤销，先移除本任务生成的 `/etc/default/grub.d/98-tianlai-cpu-isolation.cfg`，执行 `sudo update-grub`，再安排重启。重新分配接收核后，应同步更新隔离配置。
+
 完整部署为缓存、存储和显控节点配置全局 DNS，默认使用阿里公共 DNS `223.5.5.5` 和 `223.6.6.6`。节点须已启用 `systemd-resolved`，并由它管理 `/etc/resolv.conf`。在 YAML inventory 中可用 `tianlai_dns_servers: ['223.5.5.5', '223.6.6.6']` 覆盖默认列表，填 `[]` 跳过本次设置。现场需解析内部域名时填入现场 DNS。
 
 在 `deploy/ansible` 目录运行 `ansible-playbook -i inventory.yml --ask-become-pass configure_dns.yml` 可单独应用 DNS。应用后用 `resolvectl dns` 查看全局地址，再用 `resolvectl query archive.ubuntu.com` 验证解析。软件更新流程沿用现有 DNS。
