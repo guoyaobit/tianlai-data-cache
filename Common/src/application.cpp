@@ -154,6 +154,23 @@ int StoreMain(int argc, char **argv, StoreMode mode) {
     }
 }
 
+static std::set<int> parseCpuList(const std::string &list) {
+    std::set<int> cpus;
+    std::stringstream ranges(list);
+    std::string range;
+    while (std::getline(ranges, range, ',')) {
+        const auto separator = range.find('-');
+        const int first = std::stoi(range.substr(0, separator));
+        const int last = separator == std::string::npos
+            ? first : std::stoi(range.substr(separator + 1));
+        if (first < 0 || last < first || last >= CPU_SETSIZE)
+            throw std::runtime_error("invalid kernel CPU list");
+        for (int cpu = first; cpu <= last; ++cpu)
+            cpus.insert(cpu);
+    }
+    return cpus;
+}
+
 static void isolateWorkerCpus(const YamlConfig &config) {
     cpu_set_t background;
     CPU_ZERO(&background);
@@ -166,11 +183,19 @@ static void isolateWorkerCpus(const YamlConfig &config) {
     }
     dedicated.push_back(config.sendLink.cpuIds[0]);
     dedicated.push_back(config.sendLink.cpuIds[1]);
+    std::ifstream isolatedFile("/sys/devices/system/cpu/isolated");
+    std::string isolatedList;
+    isolatedFile >> isolatedList;
+    const auto kernelIsolated = parseCpuList(isolatedList);
+    std::vector<int> isolatedWorkers;
     std::set<int> isolated;
     for (int cpu : dedicated) {
-        if (cpu < 0 || cpu >= CPU_SETSIZE || !CPU_ISSET(cpu, &background))
+        if (cpu < 0 || cpu >= CPU_SETSIZE ||
+            (!CPU_ISSET(cpu, &background) && !kernelIsolated.count(cpu)))
             throw std::runtime_error("dedicated worker CPU is unavailable: " +
                                      std::to_string(cpu));
+        if (!CPU_ISSET(cpu, &background))
+            isolatedWorkers.push_back(cpu);
         if (isolated.count(cpu))
             throw std::runtime_error("dedicated workers share one physical CPU core");
         std::ifstream siblingsFile("/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
@@ -179,18 +204,8 @@ static void isolateWorkerCpus(const YamlConfig &config) {
         if (!(siblingsFile >> siblings))
             throw std::runtime_error("cannot read CPU thread siblings for " +
                                      std::to_string(cpu));
-        std::stringstream ranges(siblings);
-        std::string range;
-        while (std::getline(ranges, range, ',')) {
-            const auto separator = range.find('-');
-            const int first = std::stoi(range.substr(0, separator));
-            const int last = separator == std::string::npos
-                ? first : std::stoi(range.substr(separator + 1));
-            if (first < 0 || last < first || last >= CPU_SETSIZE)
-                throw std::runtime_error("invalid CPU thread sibling list");
-            for (int sibling = first; sibling <= last; ++sibling)
-                isolated.insert(sibling);
-        }
+        const auto siblingCpus = parseCpuList(siblings);
+        isolated.insert(siblingCpus.begin(), siblingCpus.end());
     }
     for (int cpu : isolated)
         if (CPU_ISSET(cpu, &background))
@@ -200,6 +215,16 @@ static void isolateWorkerCpus(const YamlConfig &config) {
         available = available || CPU_ISSET(cpu, &background);
     if (!available)
         throw std::runtime_error("dedicated worker CPUs leave no CPU for background threads");
+    // Domain-isolated CPUs may be absent from the inherited mask. Probe each
+    // explicitly so the kernel can reject offline CPUs or cpuset restrictions.
+    for (int cpu : isolatedWorkers) {
+        cpu_set_t worker;
+        CPU_ZERO(&worker);
+        CPU_SET(cpu, &worker);
+        if (pthread_setaffinity_np(pthread_self(), sizeof(worker), &worker))
+            throw std::runtime_error("cannot bind dedicated worker CPU: " +
+                                     std::to_string(cpu));
+    }
     if (pthread_setaffinity_np(pthread_self(), sizeof(background), &background))
         throw std::runtime_error("background CPU affinity failed");
 }
