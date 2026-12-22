@@ -235,9 +235,19 @@ def format_bytes(value):
     return f'{amount:.1f}{units[-1]}'
 
 
+def format_loss_rate(received, lost):
+    if type(received) is not int or type(lost) is not int or received < 0 or lost < 0:
+        return '-'
+    total = received + lost
+    if not total:
+        return '-'
+    # Keep small nonzero rates visible even after days of continuous capture.
+    return f'{lost / total:.2e}'
+
+
 def print_table(results):
-    print(f"{'NODE':<16} {'STATE':<22} {'UPTIME':>8} {'RX_PORTS':<9} "
-          f"{'EVENT':<13} {'LOST':>10} {'NO_DATA_PORTS':<14} {'LOSS_PORTS'}")
+    print(f"{'NODE':<16} {'IP':<15} {'STATE':<22} {'UPTIME':>8} {'RX_PORTS':<9} "
+          f"{'EVENT':<13} {'LOST':>10} {'LOSS_RATE':>12} {'NO_DATA_PORTS':<14} {'LOSS_PORTS'}")
     for item in results:
         state = item.get('runtime_state', 'UNKNOWN')
         unavailable = state in ('OFFLINE', 'NO_REPLY', 'STOPPED', 'STARTING', 'ERROR')
@@ -250,10 +260,11 @@ def print_table(results):
         loss_ports = ','.join(f'{port}:{count}' for port, count in
                               sorted(losses.items(), key=lambda entry: int(entry[0]))) or '-'
         lost = item.get('lost_packets', '-') if not unavailable else '-'
-        print(f"{'tianlaistore' + str(item['server_id'] + 1):<16} {state:<22} "
+        rate = format_loss_rate(item.get('received_packets'), lost)
+        print(f"{'tianlaistore' + str(item['server_id'] + 1):<16} {item.get('host', '-'):<15} {state:<22} "
               f"{uptime:>8} {ports:<9} "
               f"{item.get('event_state', '-'):<13} {str(lost):>10} "
-              f"{inactive:<14} {loss_ports}")
+              f"{rate:>12} {inactive:<14} {loss_ports}")
 
 
 def common_period_range(results):

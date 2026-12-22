@@ -14,6 +14,8 @@
 
 ## 1. 查看缓存和存储状态
 
+运行 `tlcache` 时，`IP` 显示缓存节点的管理地址（`host`）。`LOSS_RATE` 是本次进程运行以来各接收口合计的缺包率，按 `lost_packets / (received_packets + lost_packets)` 计算。结果使用科学计数法，尾数保留两位小数。例如每 100 包缺 1 包显示 `1.00e-02`。零丢包显示 `0.00e+00`，没有可用统计时显示 `-`。
+
 ```bash
 tlcache --json             # 存储状态 + 各缓存节点状态
 tlcache storage --json     # 只查存储服务器，返回更快
