@@ -23,26 +23,34 @@
 
 ### 按需隔离接收线程的 CPU
 
-最后三台缓存节点可分别应用桌面停用和接收核隔离。在 `deploy/ansible` 目录运行：
+在 `deploy/ansible` 目录先预览单台节点的启动参数。确认核号后执行第二条命令，更新 GRUB 并检查生成的启动菜单。脚本不会自动重启。
 
 ```bash
-ansible-playbook -i inventory.yml --ask-become-pass disable_cache_desktop.yml \
-  --limit 'tianlaistore12,tianlaistore13,tianlaistore14'
-ansible-playbook -i inventory.yml --ask-become-pass configure_cpu_isolation.yml \
-  --limit 'tianlaistore12,tianlaistore13,tianlaistore14'
+ansible-playbook -i inventory.yml -K configure_cpu_isolation.yml --limit tianlaistore13 --check
+ansible-playbook -i inventory.yml -K configure_cpu_isolation.yml --limit tianlaistore13
 ```
 
-第一条会立即停止图形登录服务并结束桌面会话，同时将后续启动目标设为 `multi-user.target`。第二条写入 GRUB，隔离在重启后生效。两项任务均按需执行。若节点原来以 `graphical.target` 启动，可用 `sudo systemctl set-default graphical.target` 恢复默认桌面启动，再用 `sudo systemctl start display-manager.service` 启动桌面。建议分别记录关闭桌面后和隔离生效后的缺包增量。
+默认严格模式从已部署的 `server.yaml` 读取收发核。接收核启用 `isolcpus=domain,managed_irq`、`nohz_full` 和 `rcu_nocbs`。普通 IRQ 的默认目标为收发核以外的在线 CPU。CPU 0 必须留在接收核之外。其他 GRUB 文件已有相同参数时，脚本会报告冲突。受管理的 IRQ 仅尽量避开接收核，驱动和 irqbalance 也可能调整实际中断分布。
 
-在 `deploy/ansible` 目录先对 `tianlaistore13` 执行：
+严格模式默认启用下表四项。只在手动运行此 playbook 时配置，普通软件更新不涉及。可在部署命令后追加 `-e tianlai_cpu_performance=false` 等参数关闭单项。每次运行都要保留所需的覆盖参数，长期配置可写入 inventory。
+
+| 变量 | 作用和影响 |
+| --- | --- |
+| `tianlai_isolate_irqbalance` | 让 irqbalance 排除接收核，未安装时不会安装。若 /etc/default/irqbalance 已配置排除项，先核对冲突。 |
+| `tianlai_isolate_workqueue` | 全局非绑定工作队列使用收发核以外的 CPU，不限制绑定到特定核的任务。 |
+| `tianlai_cpu_performance` | 所有支持的 CPU 策略切到 performance，可能增加功耗和温度。 |
+| `tianlai_disable_numa_balancing` | 全机关闭 NUMA 自动平衡，其他进程也受影响。 |
+
+维护窗口重启后，在目标节点执行只读检查。默认配置路径为 `/opt/tianlai-store/config/server.yaml`，可用 `--config` 指定。也可直接使用仓库中的 `files/check_cpu_isolation.py`。
 
 ```bash
-ansible-playbook -i inventory.yml --ask-become-pass configure_cpu_isolation.yml --limit tianlaistore13
+sudo /usr/local/sbin/tianlai-check-isolation
+sudo journalctl -b -u tianlai-cpu-tuning.service --no-pager
 ```
 
-任务从已部署的 `server.yaml` 读取接收核，检查它们与发送核互不重叠，并至少留一个 CPU 给后台任务。它将 `isolcpus=domain` 写入独立的 GRUB 配置文件并重新生成启动菜单。其他 GRUB 配置文件已有 `isolcpus` 时，任务会停止以避免冲突。此设置只影响调度负载均衡。IRQ、SMT 和接收线程绑核仍需分别核对。
+检查以完整严格模式为基准，主动关闭的项目也可能显示 WARN。SKIP 表示接口不可用或服务未运行。IRQ targets on RX 列出亲和性覆盖接收核的 IRQ 编号，是否实际发生中断要对照 /proc/interrupts 的增量。出现 WARN 时退出码为 1。
 
-在维护窗口重启后，查看 `cat /proc/cmdline` 和 `cat /sys/devices/system/cpu/isolated`。若要撤销，先移除本任务生成的 `/etc/default/grub.d/98-tianlai-cpu-isolation.cfg`，执行 `sudo update-grub`，再安排重启。重新分配接收核后，应同步更新隔离配置。
+确认收数正常后，可用 `--limit 'tianlaistore12,tianlaistore13,tianlaistore14'` 指定最后三台。切回仅调度隔离时，给部署命令追加 `-e tianlai_cpu_isolation_mode=domain`，撤销本项目的 irqbalance 覆盖和启动调优服务。完全撤销时，先切回 domain，再移除 `/etc/default/grub.d/98-tianlai-cpu-isolation.cfg` 并执行 `sudo update-grub`。重启后生效。重新分配收发核后需重新运行此 playbook。
 
 完整部署为缓存、存储和显控节点配置全局 DNS，默认使用阿里公共 DNS `223.5.5.5` 和 `223.6.6.6`。节点须已启用 `systemd-resolved`，并由它管理 `/etc/resolv.conf`。在 YAML inventory 中可用 `tianlai_dns_servers: ['223.5.5.5', '223.6.6.6']` 覆盖默认列表，填 `[]` 跳过本次设置。现场需解析内部域名时填入现场 DNS。
 

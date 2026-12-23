@@ -4,6 +4,14 @@
   gather_facts: false
   become: true
   serial: 1
+  vars:
+    strict_mode: "{{ (tianlai_cpu_isolation_mode | default('strict')) == 'strict' }}"
+    ban_irq: "{{ strict_mode | bool and tianlai_isolate_irqbalance | default(true) | bool }}"
+    limit_work: "{{ strict_mode | bool and tianlai_isolate_workqueue | default(true) | bool }}"
+    performance: "{{ strict_mode | bool and tianlai_cpu_performance | default(true) | bool }}"
+    disable_numa: "{{ strict_mode | bool and tianlai_disable_numa_balancing | default(true) | bool }}"
+    irq_dir: /etc/systemd/system/irqbalance.service.d
+    tuning_unit: /etc/systemd/system/tianlai-cpu-tuning.service
   tasks:
     - name: Read deployed cache configuration
       ansible.builtin.slurp:
@@ -21,7 +29,7 @@
           - -c
           - |
             import json
-            import os
+            from itertools import groupby
             import re
             import sys
             from pathlib import Path
@@ -30,25 +38,74 @@
             count = 8 if int(sys.argv[1]) < 3 else 4
             receive = [config.get(f"cpuId{i}") for i in range(count)]
             send = [config.get(f"sendCpuId{i}") for i in range(2)]
-            available = os.sched_getaffinity(0)
+            # Already isolated CPUs can be absent from Ansible's inherited affinity.
+            available = set()
+            for part in Path("/sys/devices/system/cpu/online").read_text().strip().split(","):
+                first, _, last = part.partition("-")
+                available.update(range(int(first), int(last or first) + 1))
             workers = receive + send
             if (any(type(cpu) is not int or cpu not in available for cpu in workers)
                     or len(set(workers)) != len(workers) or not available.difference(workers)):
                 sys.exit("Expected distinct online receive/send CPUs and at least one background CPU")
 
+            def cpu_list(cpus):
+                ranges = []
+                for _, group in groupby(enumerate(sorted(cpus)), lambda pair: pair[1] - pair[0]):
+                    values = [cpu for _, cpu in group]
+                    ranges.append(str(values[0]) if len(values) == 1 else f"{values[0]}-{values[-1]}")
+                return ",".join(ranges)
+
+            rx = cpu_list(receive)
+            params = [f"isolcpus=domain,{rx}"]
+            if sys.argv[2] == "strict":
+                if 0 in receive:
+                    sys.exit("Keep boot CPU 0 outside nohz_full; reassign the receive CPU first")
+                params = [f"isolcpus=domain,managed_irq,{rx}", f"nohz_full={rx}",
+                          f"rcu_nocbs={rx}", f"irqaffinity={cpu_list(available.difference(workers))}"]
+            elif sys.argv[2] != "domain":
+                sys.exit("Expected tianlai_cpu_isolation_mode=strict or domain")
+
             dropin = Path("/etc/default/grub.d/98-tianlai-cpu-isolation.cfg")
             files = [Path("/etc/default/grub"), *dropin.parent.glob("*.cfg")]
             for path in files:
-                if path != dropin and any(re.search(r"\bisolcpus\s*=", line)
+                if path != dropin and any(re.search(r"\b(isolcpus|nohz_full|rcu_nocbs|irqaffinity)\s*=", line)
                                            for line in path.read_text().splitlines()
                                            if not line.lstrip().startswith("#")):
-                    sys.exit(f"Existing isolcpus setting in {path}; review it before proceeding")
-            print(",".join(map(str, sorted(receive))))
+                    sys.exit(f"Existing CPU isolation or IRQ setting in {path}; review before proceeding")
+            def mask(cpus):
+                bits = sum(1 << cpu for cpu in cpus)
+                groups = []
+                while bits:
+                    groups.append(f"{bits & 0xffffffff:08x}")
+                    bits >>= 32
+                return ",".join(reversed(groups))
+
+            defaults = Path("/etc/default/irqbalance")
+            if sys.argv[3] == "yes" and defaults.exists() and re.search(
+                    r"(?m)^\s*(?:export\s+)?IRQBALANCE_BANNED_CPU(?:S|LIST)\s*=", defaults.read_text()):
+                sys.exit("Review existing CPU exclusions in /etc/default/irqbalance first")
+            print(json.dumps(dict(params=" ".join(params), rx=rx, banned=mask(receive),
+                                  background=mask(available.difference(workers)))))
           - "{{ tianlai_server_id | string }}"
+          - "{{ tianlai_cpu_isolation_mode | default('strict') }}"
+          - "{{ (ban_irq | bool) | ternary('yes', 'no') }}"
         stdin: "{{ cache_cpu_config | to_json }}"
       register: isolation
       changed_when: false
       check_mode: false
+
+    - name: Record planned settings
+      ansible.builtin.set_fact:
+        plan: "{{ isolation.stdout | from_json }}"
+
+    - name: Show planned boot parameters
+      ansible.builtin.debug:
+        msg:
+          kernel: "{{ plan.params }}"
+          irqbalance: "{{ ban_irq }}"
+          workqueue: "{{ limit_work }}"
+          performance: "{{ performance }}"
+          disable_numa_balancing: "{{ disable_numa }}"
 
     - name: Set the GRUB receive CPU isolation parameter
       ansible.builtin.copy:
@@ -58,7 +115,7 @@
         mode: '0644'
         backup: true
         content: |
-          GRUB_CMDLINE_LINUX="${GRUB_CMDLINE_LINUX-} isolcpus=domain,{{ isolation.stdout | trim }}"
+          GRUB_CMDLINE_LINUX="${GRUB_CMDLINE_LINUX-} {{ plan.params }}"
 
     - name: Regenerate the boot menu
       ansible.builtin.command:
@@ -66,5 +123,72 @@
 
     - name: Verify the generated kernel command line
       ansible.builtin.command:
-        argv: [grep, -F, "isolcpus=domain,{{ isolation.stdout | trim }}", /boot/grub/grub.cfg]
+        argv: [grep, -F, "{{ plan.params }}", /boot/grub/grub.cfg]
       changed_when: false
+
+    - name: Install read-only isolation checker
+      ansible.builtin.copy:
+        src: check_cpu_isolation.py
+        dest: /usr/local/sbin/tianlai-check-isolation
+        mode: '0755'
+
+    - name: Prepare irqbalance overrides
+      ansible.builtin.file:
+        path: "{{ irq_dir }}"
+        state: directory
+        mode: '0755'
+      when: ban_irq | bool
+
+    - name: Exclude receive CPUs on both older and newer irqbalance versions
+      ansible.builtin.copy:
+        dest: "{{ irq_dir }}/90-tianlai.conf"
+        mode: '0644'
+        content: |
+          [Service]
+          Environment="IRQBALANCE_BANNED_CPUS={{ plan.banned }}"
+          Environment="IRQBALANCE_BANNED_CPULIST={{ plan.rx }}"
+      when: ban_irq | bool
+
+    - name: Remove our irqbalance override when disabled
+      ansible.builtin.file:
+        path: "{{ irq_dir }}/90-tianlai.conf"
+        state: absent
+      when: not (ban_irq | bool)
+
+    - name: Install boot-time tuning helper
+      ansible.builtin.copy:
+        src: tune_cpu.py
+        dest: /usr/local/sbin/tianlai-tune-cpu
+        mode: '0755'
+
+    - name: Configure tuning for the next boot
+      ansible.builtin.copy:
+        dest: "{{ tuning_unit }}"
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Tianlai CPU tuning
+          After=systemd-sysctl.service ondemand.service
+          Before=tianlai-cache.service
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/usr/bin/python3 /usr/local/sbin/tianlai-tune-cpu --rx {{ plan.rx }} {{ ('--workqueue ' ~ plan.background) if limit_work | bool else '' }} {{ '--performance' if performance | bool else '' }} {{ '--disable-numa' if disable_numa | bool else '' }}
+
+          [Install]
+          WantedBy=multi-user.target
+      when: strict_mode | bool
+
+    - name: Enable or disable next-boot tuning without touching running services
+      ansible.builtin.file:
+        path: /etc/systemd/system/multi-user.target.wants/tianlai-cpu-tuning.service
+        src: "{{ tuning_unit if strict_mode | bool else omit }}"
+        state: "{{ 'link' if strict_mode | bool else 'absent' }}"
+      when: not ansible_check_mode
+
+    - name: Remove the strict tuning unit in domain mode
+      ansible.builtin.file:
+        path: "{{ tuning_unit }}"
+        state: absent
+      when: not (strict_mode | bool)
